@@ -46,3 +46,8 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# ДЗ-4: локальные данные, отчёты и журналы
+.local/
+logs/
+out/

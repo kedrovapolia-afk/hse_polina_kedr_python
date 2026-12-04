@@ -10,9 +10,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import requests
+import xml.etree.ElementTree as ET
 
-from prime.hw4 import get_cbr_rate, weekly_report
-
+from prime.hw4 import (
+    _rate_db,
+    get_cbr_rate,
+    refresh_cbr_rate,
+    revenue_in_currency,
+    weekly_report,
+)
 
 XML_USD = """<?xml version="1.0" encoding="windows-1251"?>
 <ValCurs Date="12.04.2025" name="Foreign Currency Market">
@@ -110,6 +116,75 @@ class CbrRetryTests(unittest.TestCase):
         self.assertEqual(report[0]["rate_reason"], "HTTP 503")
         self.assertIsNone(report[0]["revenue_currency"])
         self.assertEqual(report[1]["revenue_kopecks"], 12_345)
+
+
+    def test_refresh_replaces_one_rate_and_preserves_other_days(self) -> None:
+        first = date(2025, 4, 26)
+        with _rate_db(self.db) as connection:
+            for index in range(7):
+                day = first + timedelta(days=index)
+                connection.execute(
+                    "INSERT INTO cbr_rates VALUES (?, ?, ?, ?)",
+                    (day.isoformat(), "CNY", day.isoformat(), "11.3506"),
+                )
+
+        fixture = Path(__file__).parent / "fixtures" / "cbr_rate_corrected.xml"
+        before_amount = revenue_in_currency(107_526_200, Decimal("11.3506"))
+        result = refresh_cbr_rate(first, "CNY", fixture, self.db)
+        after_amount = revenue_in_currency(107_526_200, result["new_rate"])
+
+        with _rate_db(self.db) as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM cbr_rates WHERE query_day=? AND currency=?",
+                (first.isoformat(), "CNY"),
+            ).fetchone()[0]
+            other_rows = connection.execute(
+                "SELECT COUNT(*) FROM cbr_rates WHERE currency='CNY' AND query_day<>?",
+                (first.isoformat(),),
+            ).fetchone()[0]
+
+        self.assertEqual(result["old_rate"], Decimal("11.3506"))
+        self.assertEqual(result["new_rate"], Decimal("12.3506"))
+        self.assertEqual(before_amount, Decimal("94731.73"))
+        self.assertNotEqual(before_amount, after_amount)
+        self.assertEqual(result["matching_records"], 1)
+        self.assertEqual(count, 1)
+        self.assertEqual(other_rows, 6)
+
+
+
+    def test_corrected_xml_changes_only_cny_rate_consistently(self) -> None:
+        fixtures = Path(__file__).parent / "fixtures"
+        original = ET.fromstring((fixtures / "cbr_rate_original.xml").read_bytes())
+        corrected = ET.fromstring((fixtures / "cbr_rate_corrected.xml").read_bytes())
+        original_values = {
+            node.findtext("CharCode"): (
+                node.findtext("Nominal"),
+                node.findtext("Value"),
+                node.findtext("VunitRate"),
+            )
+            for node in original.findall("Valute")
+        }
+        corrected_values = {
+            node.findtext("CharCode"): (
+                node.findtext("Nominal"),
+                node.findtext("Value"),
+                node.findtext("VunitRate"),
+            )
+            for node in corrected.findall("Valute")
+        }
+        changed = [
+            code for code in original_values
+            if original_values[code] != corrected_values[code]
+        ]
+        nominal, value, rate = corrected_values["CNY"]
+        self.assertEqual(changed, ["CNY"])
+        self.assertEqual(nominal, original_values["CNY"][0])
+        self.assertEqual(
+            Decimal(value.replace(",", ".")) / Decimal(nominal),
+            Decimal(rate.replace(",", ".")),
+        )
+
 
 
 if __name__ == "__main__":

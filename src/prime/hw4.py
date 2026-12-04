@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import csv
+import json
 import logging
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -172,6 +174,29 @@ def _rate_db(path: Path) -> sqlite3.Connection:
     return connection
 
 
+def parse_cbr_xml(content: bytes, currency: str) -> tuple[date, Decimal]:
+    """Проверить XML ЦБ и получить курс за одну единицу валюты."""
+    root = ET.fromstring(content)
+    rate_day = datetime.strptime(root.attrib["Date"], "%d.%m.%Y").date()
+    item = next(node for node in root.findall("Valute") if node.findtext("CharCode") == currency)
+    nominal = Decimal(item.findtext("Nominal", "").replace(",", "."))
+    value = Decimal(item.findtext("Value", "").replace(",", "."))
+    rate = Decimal(item.findtext("VunitRate", "").replace(",", "."))
+    if nominal <= 0 or value <= 0 or rate <= 0:
+        raise ValueError("Номинал и курс должны быть положительными")
+    calculated = (value / nominal).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    if calculated != rate.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP):
+        raise ValueError("VunitRate не совпадает с Value / Nominal")
+    return rate_day, rate
+
+
+def revenue_in_currency(revenue_kopecks: int, rub_per_unit: Decimal) -> Decimal:
+    """Перевести рублёвую выручку в валюту и округлить до копеек."""
+    return (Decimal(revenue_kopecks) / 100 / rub_per_unit).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+
+
 def get_cbr_rate(
     query_day: date,
     currency: str,
@@ -215,15 +240,7 @@ def get_cbr_rate(
                 return {"rate_day": None, "rub_per_unit": None, "reason": f"HTTP {status}"}
             else:
                 try:
-                    root = ET.fromstring(response.content)
-                    rate_day = datetime.strptime(root.attrib["Date"], "%d.%m.%Y").date()
-                    item = next(
-                        node for node in root.findall("Valute")
-                        if node.findtext("CharCode") == currency
-                    )
-                    rate = Decimal(item.findtext("VunitRate", "").replace(",", "."))
-                    if rate <= 0:
-                        raise ValueError("курс должен быть положительным")
+                    rate_day, rate = parse_cbr_xml(response.content, currency)
                 except (ET.ParseError, KeyError, StopIteration, ValueError) as exc:
                     return {
                         "rate_day": None,
@@ -247,6 +264,43 @@ def get_cbr_rate(
     return {"rate_day": None, "rub_per_unit": None, "reason": last_reason}
 
 
+def refresh_cbr_rate(
+    query_day: date,
+    currency: str,
+    xml_path: Path,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Заменить сохранённый курс из проверенной копии XML, сохранив тот же ключ."""
+    path = db_path or PROJECT_ROOT / ".local" / "cbr_rates.sqlite3"
+    rate_day, new_rate = parse_cbr_xml(xml_path.read_bytes(), currency)
+    with _rate_db(path) as connection:
+        old = connection.execute(
+            "SELECT rate_day, rub_per_unit FROM cbr_rates WHERE query_day=? AND currency=?",
+            (query_day.isoformat(), currency),
+        ).fetchone()
+        if old is None:
+            raise ValueError(f"В кеше нет курса {currency} для {query_day}; нечего обновлять")
+        connection.execute(
+            """INSERT OR REPLACE INTO cbr_rates
+               (query_day, currency, rate_day, rub_per_unit)
+               VALUES (?, ?, ?, ?)""",
+            (query_day.isoformat(), currency, rate_day.isoformat(), str(new_rate)),
+        )
+        count = connection.execute(
+            "SELECT COUNT(*) FROM cbr_rates WHERE query_day=? AND currency=?",
+            (query_day.isoformat(), currency),
+        ).fetchone()[0]
+    return {
+        "query_day": query_day,
+        "currency": currency,
+        "old_rate_day": date.fromisoformat(old[0]),
+        "old_rate": Decimal(old[1]),
+        "new_rate_day": rate_day,
+        "new_rate": new_rate,
+        "matching_records": count,
+    }
+
+
 def weekly_report(variant: int) -> list[dict[str, Any]]:
     first, last, currency = variant_period(variant)
     log.info("ДЗ-4, вариант %d: %s—%s, валюта %s", variant, first, last, currency)
@@ -267,9 +321,7 @@ def weekly_report(variant: int) -> list[dict[str, Any]]:
         rate = get_cbr_rate(row["day"], currency)
         amount = None
         if rate["rub_per_unit"] is not None:
-            amount = (Decimal(row["revenue_kopecks"]) / 100 / rate["rub_per_unit"]).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
-            )
+            amount = revenue_in_currency(row["revenue_kopecks"], rate["rub_per_unit"])
         report_rows.append({
             **row,
             "currency": currency,
@@ -326,27 +378,43 @@ def peak_mib() -> float:
     return peak / (2**20 if sys.platform == "darwin" else 2**10)
 
 
-def benchmark(storage: str, variant: int, repeats: int = 3) -> dict[str, Any]:
+def benchmark(
+    storage: str,
+    variant: int | None = None,
+    repeats: int = 3,
+    first: date | None = None,
+    last: date | None = None,
+    json_output: bool = False,
+) -> dict[str, Any]:
     if repeats < 3:
         raise ValueError("Для замера нужно минимум три повтора")
-    first, last, _ = variant_period(variant)
-    timings: list[float] = []
+    if variant is not None:
+        if first is not None or last is not None:
+            raise ValueError("Используйте либо вариант, либо даты периода")
+        first, last, _ = variant_period(variant)
+    elif first is None or last is None:
+        raise ValueError("Передайте вариант или обе даты --start и --end")
+    if first is None or last is None or first > last:
+        raise ValueError("Начало периода должно быть не позже конца")
 
+    timings: list[float] = []
     if storage == "postgres":
         with get_engine().connect() as connection:
-            postgres_rows(connection, first, last)  # прогрев
+            sample_rows = postgres_rows(connection, first, last)  # прогрев
             for _ in range(repeats):
                 started = time.perf_counter()
-                postgres_rows(connection, first, last)
+                current_rows = postgres_rows(connection, first, last)
                 timings.append((time.perf_counter() - started) * 1000)
+                compare_rows(sample_rows, current_rows)
     elif storage == "clickhouse":
         client = open_clickhouse()
         try:
-            clickhouse_rows(client, first, last)  # прогрев
+            sample_rows = clickhouse_rows(client, first, last)  # прогрев
             for _ in range(repeats):
                 started = time.perf_counter()
-                clickhouse_rows(client, first, last)
+                current_rows = clickhouse_rows(client, first, last)
                 timings.append((time.perf_counter() - started) * 1000)
+                compare_rows(sample_rows, current_rows)
         finally:
             client.close()
     else:
@@ -354,10 +422,93 @@ def benchmark(storage: str, variant: int, repeats: int = 3) -> dict[str, Any]:
 
     result = {
         "storage": storage,
+        "start": first.isoformat(),
+        "end": last.isoformat(),
         "times_ms": timings,
         "median_ms": median(timings),
         "peak_mib": peak_mib(),
+        "rows": [{**row, "day": row["day"].isoformat()} for row in sample_rows],
     }
-    print(f"{storage}: повторы, мс = " + ", ".join(f"{value:.2f}" for value in timings))
-    print(f"Медиана: {result['median_ms']:.2f} мс; пик памяти Python: {result['peak_mib']:.2f} МиБ")
+    if json_output:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        print(f"{storage}: период {first}—{last}")
+        print(f"Повторы, мс = " + ", ".join(f"{value:.2f}" for value in timings))
+        print(f"Медиана: {result['median_ms']:.2f} мс; пик памяти Python: {result['peak_mib']:.2f} МиБ")
     return result
+
+
+def volume_study(variant: int, periods: list[int], repeats: int = 5) -> list[dict[str, Any]]:
+    """Сравнить объёмы в отдельных процессах Python и сверить результаты баз."""
+    if len(periods) < 2 or any(days < 1 for days in periods):
+        raise ValueError("Для исследования укажите минимум два положительных периода")
+    if len(set(periods)) != len(periods):
+        raise ValueError("Длина периода не должна повторяться")
+    first, _, _ = variant_period(variant)
+    reports: list[dict[str, Any]] = []
+
+    for days in periods:
+        last = first + timedelta(days=days - 1)
+        measurements: dict[str, dict[str, Any]] = {}
+        for storage in ("postgres", "clickhouse"):
+            command = [
+                sys.executable, "-m", "prime.cli", "benchmark",
+                "--storage", storage,
+                "--start", first.isoformat(),
+                "--end", last.isoformat(),
+                "--repeats", str(repeats),
+                "--json",
+            ]
+            completed = subprocess.run(
+                command, cwd=PROJECT_ROOT, capture_output=True, text=True, check=True
+            )
+            measurements[storage] = json.loads(completed.stdout)
+
+        pg_rows = _normalize(measurements["postgres"]["rows"], first, last)
+        ch_rows = _normalize(measurements["clickhouse"]["rows"], first, last)
+        compare_rows(pg_rows, ch_rows)
+        reports.append({
+            "days": days,
+            "start": first,
+            "end": last,
+            "postgres": {key: value for key, value in measurements["postgres"].items() if key != "rows"},
+            "clickhouse": {key: value for key, value in measurements["clickhouse"].items() if key != "rows"},
+            "results_match": True,
+        })
+
+    output = PROJECT_ROOT / "out" / "volume_study.csv"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", newline="", encoding="utf-8-sig") as file:
+        fields = (
+            "days", "start", "end", "postgres_times_ms", "postgres_median_ms",
+            "postgres_peak_mib", "clickhouse_times_ms", "clickhouse_median_ms",
+            "clickhouse_peak_mib", "results_match",
+        )
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        for row in reports:
+            writer.writerow({
+                "days": row["days"],
+                "start": row["start"].isoformat(),
+                "end": row["end"].isoformat(),
+                "postgres_times_ms": "; ".join(f"{v:.2f}" for v in row["postgres"]["times_ms"]),
+                "postgres_median_ms": f"{row['postgres']['median_ms']:.2f}",
+                "postgres_peak_mib": f"{row['postgres']['peak_mib']:.2f}",
+                "clickhouse_times_ms": "; ".join(f"{v:.2f}" for v in row["clickhouse"]["times_ms"]),
+                "clickhouse_median_ms": f"{row['clickhouse']['median_ms']:.2f}",
+                "clickhouse_peak_mib": f"{row['clickhouse']['peak_mib']:.2f}",
+                "results_match": row["results_match"],
+            })
+
+    print("Дней | Период | PostgreSQL повторы (мс) | медиана | МиБ | ClickHouse повторы (мс) | медиана | МиБ")
+    for row in reports:
+        pg, ch = row["postgres"], row["clickhouse"]
+        pg_times = ", ".join(f"{value:.2f}" for value in pg["times_ms"])
+        ch_times = ", ".join(f"{value:.2f}" for value in ch["times_ms"])
+        print(
+            f"{row['days']} | {row['start']}—{row['end']} | {pg_times} | "
+            f"{pg['median_ms']:.2f} | {pg['peak_mib']:.2f} | {ch_times} | "
+            f"{ch['median_ms']:.2f} | {ch['peak_mib']:.2f} | совпали"
+        )
+    print(f"Подробные замеры сохранены: {output}")
+    return reports
